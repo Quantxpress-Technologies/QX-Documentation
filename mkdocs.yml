@@ -108,3 +108,4 @@ nav:
               - Redis Backup: bod-eod/bod-eod/eod/redis_backup.md
               - DB Cleanup: bod-eod/bod-eod/eod/database-table-cleanup.md
               - Strategy Statistics IV Cleanup: bod-eod/bod-eod/eod/strategy-statistics-dynamic-iv-cleanup.md
+              - Tick Data Cleanup: bod-eod/bod-eod/eod/prune-tickdata.md

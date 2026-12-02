@@ -2,34 +2,25 @@
 
 ## 1. Purpose
 
-The `rt_ivobj_and_sstat.py` script performs two database cleanup operations in a single execution:
+The `rt_ivobj_and_sstat.py` script performs strategy-retention cleanup and Redis-based instrument validation in one execution.
 
-1. Retains `StrategyStatisticsLogs` and `DynamicIVObjects` data for selected strategies and strategy instances.
-2. Removes stale strategy instances and instrument-related records by comparing database data with the Redis instrument master.
+The script performs the following operations:
 
-The script works with:
+1. Retains `StrategyStatisticsLogs` and `DynamicIVObjects` data for selected strategy instances.
+2. Excludes copy-trade strategy instances marked for deletion in Redis from the retention list.
+3. Removes statistics and dynamic IV objects that are not retained, including zero-position legs.
+4. Loads the instrument master from Redis and validates instrument references.
+5. Removes stale strategy instances or missing instrument pairs.
+6. Applies an expiry-date filter to the Redis instrument master only when the script runs at or after 16:00 server-local time.
 
-* MySQL
-* Redis
-* JSON-formatted `IVObjects` data
+The script uses:
 
-The cleanup is performed in two phases:
+- MySQL
+- Redis
+- JSON-formatted `IVObjects` data
+- Newline-separated CSV records stored in the Redis `INSTRUMENTS` string
 
-```text
-MySQL Strategy Retention
-        ↓
-Clean StrategyStatisticsLogs
-        ↓
-Clean DynamicIVObjects
-        ↓
-Redis Instrument Validation
-        ↓
-Clean Stale StrategyInstances
-        ↓
-Clean Missing Instrument Records
-```
-
-> ⚠️ **Warning:** This script performs destructive database operations. Always verify the selected strategies, instances, database, and Redis instrument master before execution.
+> **Warning:** This script performs destructive database operations. Verify the MySQL database, strategy selection, Redis keys, instrument-master data, and expiry column before running it.
 
 ---
 
@@ -37,28 +28,33 @@ Clean Missing Instrument Records
 
 ```mermaid
 flowchart TD
-    A[Start] --> B[Parse Arguments]
-    B --> C[Initialize Logger]
-    C --> D[Build MySQL Configuration]
-    D --> E[Parse Strategies]
+    A[Start] --> B[Parse command-line arguments]
+    B --> C[Initialize logger]
+    C --> D[Build MySQL configuration]
+    D --> E[Parse strategy selection]
     E --> F[Connect to MySQL]
-    F --> G[Find Retained StrategyInstanceId Values]
-    G --> H[Clean StrategyStatisticsLogs]
-    H --> I[Clean DynamicIVObjects]
-    I --> J[Connect to Redis]
-    J --> K[Load INSTRUMENTS]
-    K --> L[Read StrategyInstances]
-    L --> M[Validate InstrumentIds]
-    M --> N[Remove Stale Instances / Instrument Pairs]
-    N --> O[Close MySQL Connection]
-    O --> P[End]
+    F --> G[Find retained StrategyInstanceId values]
+    G --> H[Read copy-trade deletion flags from Redis]
+    H --> I[Exclude flagged IDs from retention]
+    I --> J[Clean StrategyStatisticsLogs]
+    J --> K[Clean DynamicIVObjects]
+    K --> L[Commit retention cleanup]
+    L --> M[Clear processed copy-trade flag keys]
+    M --> N{Server time before 16:00?}
+    N -- Yes --> O[Load instruments without expiry filtering]
+    N -- No --> P[Exclude instruments expiring today or earlier]
+    O --> Q[Validate StrategyInstances]
+    P --> Q
+    Q --> R[Delete stale instances or missing instrument pairs]
+    R --> S[Close MySQL connection]
+    S --> T[End]
 ```
 
 ---
 
-# 3. Logging
+## 3. Logging
 
-## 3.1 Logger Initialization
+### 3.1 Logger Initialization
 
 The script initializes a logger named:
 
@@ -72,17 +68,9 @@ The logger can be reinitialized using:
 init_logger(log_file)
 ```
 
-The logger records:
+The logger records informational messages, warnings, and errors related to database cleanup, Redis processing, skipped records, and failures.
 
-* Information messages
-* Warning messages
-* Error messages
-
-These messages provide visibility into database cleanup, Redis processing, skipped records, and failures.
-
----
-
-## 3.2 Log File
+### 3.2 Log File
 
 The default log file is:
 
@@ -90,9 +78,7 @@ The default log file is:
 rt_ivobj_and_sstat.log
 ```
 
-The file is created next to the script.
-
-The log file is opened in append mode, so messages from subsequent executions are added to the existing log file.
+It is created beside the script and opened in append mode. Messages from later executions are added to the existing file.
 
 A custom log file can be supplied using:
 
@@ -102,121 +88,91 @@ A custom log file can be supplied using:
 
 ---
 
-# 4. MySQL Connection
+## 4. MySQL Connection
 
-## 4.1 Database Configuration
+### 4.1 Database Configuration
 
-The script obtains default MySQL configuration values from:
+The script obtains default database configuration values through:
 
 ```python
 get("db", ...)
 ```
 
-The supported configuration values are:
+The configuration includes:
 
-```text
-user
-password
-host
-database
-port
-```
+| Parameter | Default source |
+|---|---|
+| User | Global configuration / `root` |
+| Password | Global configuration / `root` |
+| Host | Global configuration / `127.0.0.1` |
+| Database | Global configuration / `Blitz` |
+| Port | Global configuration / `3306` |
 
-The command-line arguments can override these values.
+Command-line arguments can override these values.
 
-### Default Values
-
-| Parameter | Default                                 |
-| --------- | --------------------------------------- |
-| User      | From global configuration / `root`      |
-| Password  | From global configuration / `root`      |
-| Host      | From global configuration / `127.0.0.1` |
-| Database  | From global configuration / `Blitz`     |
-| Port      | From global configuration / `3306`      |
-
----
-
-## 4.2 `get_db_connection()`
+### 4.2 `get_db_connection()`
 
 ```python
 get_db_connection(config)
 ```
 
-This function creates a MySQL connection using `mysql.connector`.
+This function creates a MySQL connection using `mysql.connector` and the configured username, password, host, database, and port.
 
-The connection uses:
+If the connection succeeds, the connection object is returned. If a MySQL connection error occurs, the error is logged and `None` is returned. The main process stops if it cannot connect to MySQL.
 
-* Username
-* Password
-* Host
-* Database
-* Port
-
-If the connection succeeds, the connection object is returned.
-
-If a MySQL connection error occurs:
-
-```text
-Error connecting to the database: <error>
-```
-
-is logged and `None` is returned.
-
-The main process stops when a database connection cannot be established.
+**Security note:** The current script prints the database connection details, including the password, to standard output before connecting. Remove or mask the password in that print statement before using the script in shared logs, terminals, or production environments.
 
 ---
 
-# 5. Redis Connection
+## 5. Redis Connection
 
-## 5.1 `get_redis_connection()`
+### 5.1 `get_redis_connection()`
 
 ```python
 get_redis_connection(args)
 ```
 
-The Redis connection uses:
+The Redis client uses the following arguments:
 
-| Parameter | Source         |
-| --------- | -------------- |
-| Host      | `--redis-host` |
-| Port      | `--redis-port` |
-| Database  | `--redis-db`   |
+| Parameter | Argument |
+|---|---|
+| Host | `--redis-host` |
+| Port | `--redis-port` |
+| Database | `--redis-db` |
 
-The connection uses:
+The client is created with:
 
-```text
+```python
 decode_responses=True
 ```
 
-After creating the Redis client, the script executes:
+The script validates the connection by calling:
 
 ```python
 redis_conn.ping()
 ```
 
-to validate connectivity.
-
-If Redis connection fails, the error is logged and `None` is returned.
+If Redis connection fails, the error is logged and `None` is returned. The retention phase can still proceed, but Redis-dependent copy-trade flag processing and instrument cleanup will not be available.
 
 ---
 
-# 6. Strategy Retention
+## 6. Strategy Retention
 
-## 6.1 Strategy Input
+### 6.1 Strategy Input
 
-The script accepts the strategy selection through:
+Strategy selection is supplied using:
 
 ```bash
 --strategies
 ```
 
-The default value is:
+The default is:
 
 ```text
 Copy Trade:Matrix
 ```
 
-The expected format is:
+The supported format is:
 
 ```text
 StrategyName:InstanceName1|InstanceName2,StrategyName2
@@ -225,28 +181,23 @@ StrategyName:InstanceName1|InstanceName2,StrategyName2
 Example:
 
 ```bash
-python script.py --strategies "ABX1:Instance1|Instance2,XYZ"
+python rt_ivobj_and_sstat.py --strategies "ABX1:Instance1|Instance2,XYZ"
 ```
 
-This represents:
+This selects the named instances `Instance1` and `Instance2` for strategy `ABX1`, and all instances for strategy `XYZ`.
 
-```text
-ABX1
- ├── Instance1
- └── Instance2
+### 6.2 Strategy Parsing
 
-XYZ
- └── All instances
-```
-
----
-
-## 6.2 Strategy Parsing
-
-The script separates multiple strategy definitions using:
+The script splits multiple strategy definitions using a comma:
 
 ```text
 ,
+```
+
+If a strategy definition contains a colon, it is split into the strategy name and instance names. Instance names are separated using a pipe:
+
+```text
+|
 ```
 
 For example:
@@ -255,39 +206,22 @@ For example:
 ABX1:Instance1|Instance2,XYZ
 ```
 
-becomes two entries:
+is parsed as:
 
 ```text
-ABX1:Instance1|Instance2
-XYZ
+ABX1 -> Instance1, Instance2
+XYZ  -> all instances
 ```
 
-When `:` is present, the value is split into:
+### 6.3 Strategy Without Instance Names
 
-```text
-Strategy Name
-Instance Names
-```
-
-Instance names are then separated using:
-
-```text
-|
-```
-
----
-
-## 6.3 Strategy Without Instance Name
-
-A strategy can also be supplied without `:`.
-
-Example:
+A strategy supplied without a colon, such as:
 
 ```text
 XYZ
 ```
 
-If the strategy value is alphanumeric, the script stores it as:
+is accepted when the strategy string is alphanumeric. It is stored as:
 
 ```python
 {
@@ -295,55 +229,21 @@ If the strategy value is alphanumeric, the script stores it as:
 }
 ```
 
-The `*` value represents all instances for that strategy.
+The `*` marker means all instances for that strategy.
+
+### 6.4 Invalid Strategy Input
+
+Invalid strategy definitions are logged and are not added to the strategy dictionary. Examples include malformed colon-separated values or strategy names that do not satisfy the parser's alphanumeric check.
 
 ---
 
-## 6.4 Invalid Strategy Input
+## 7. Finding Retained Strategy Instances
 
-Invalid strategy definitions are logged.
+The script queries `StrategyStatisticsLogs` to find the `StrategyInstanceId` values that match the selected strategies. These IDs are collected in `instance_ids`.
 
-Examples include:
+### 7.1 Retain All Instances
 
-```text
-Invalid strategy format
-```
-
-or strategy names that do not satisfy the expected parsing rules.
-
-Invalid entries are not added to the retention dictionary.
-
----
-
-# 7. Finding Retained Strategy Instances
-
-The script uses `StrategyStatisticsLogs` to find the `StrategyInstanceId` values that should be retained.
-
-The resulting IDs are stored in:
-
-```text
-instance_ids
-```
-
-There are two lookup modes.
-
----
-
-## 7.1 Retain All Instances for a Strategy
-
-When a strategy is represented as:
-
-```text
-StrategyName:*
-```
-
-or parsed into:
-
-```python
-["*"]
-```
-
-the script queries:
+When a strategy is selected with the `*` marker, the script runs:
 
 ```sql
 SELECT StrategyInstanceId
@@ -351,75 +251,146 @@ FROM StrategyStatisticsLogs
 WHERE StrategyName = %s
 ```
 
-All matching `StrategyInstanceId` values are added to the retention list.
+All matching IDs are added to the retention list.
 
----
+### 7.2 Retain Specific Instances
 
-## 7.2 Retain Specific Instances
-
-For input such as:
+For a selection such as:
 
 ```text
 ABX1:Instance1|Instance2
 ```
 
-the script searches using:
+the script queries by strategy name and the selected instance names:
 
 ```sql
 SELECT StrategyInstanceId
 FROM StrategyStatisticsLogs
 WHERE StrategyName = %s
-AND StrategyInstanceName IN (...)
+  AND StrategyInstanceName IN (...)
 ```
 
-Only matching strategy instances are retained.
+Only matching `StrategyInstanceId` values are retained.
 
 ---
 
-# 8. No Retained Instances
+## 8. Copy-Trade Deletion Flags in Redis
 
-If no `StrategyInstanceId` values are found, the script performs a full cleanup of the two retention-related tables.
+### 8.1 Redis Key Format
 
-It deletes all rows from:
+Copy-trade instances marked for deletion are represented by Redis keys with this format:
+
+```text
+<prefix>:<EntityId>:<StrategyInstanceId>
+```
+
+The default prefix is:
+
+```text
+COPYTRADEINSTANCEDELETE
+```
+
+Example:
+
+```text
+COPYTRADEINSTANCEDELETE:<EntityId>:<StrategyInstanceId>
+```
+
+The key's value is treated as a marker; the script identifies the flagged instance from the final segment of the key.
+
+### 8.2 `load_copytrade_delete_ids()`
+
+```python
+load_copytrade_delete_ids(redis_conn, prefix)
+```
+
+This function scans Redis using:
+
+```text
+<prefix>:*
+```
+
+It extracts the final key segment as the `StrategyInstanceId`, converts it to uppercase, and stores the Redis key under that ID.
+
+The returned structure is a dictionary similar to:
+
+```python
+{
+    "UPPERCASED_STRATEGY_INSTANCE_ID": [
+        "COPYTRADEINSTANCEDELETE:<EntityId>:<StrategyInstanceId>"
+    ]
+}
+```
+
+Malformed keys that do not contain at least three colon-separated segments, or have an empty final segment, are ignored and logged.
+
+If Redis is unavailable or scanning fails, the function returns `None`. In that case, the script does not apply copy-trade deletion flags to the retention list.
+
+### 8.3 Excluding Flagged Instances from Retention
+
+After finding the selected strategy instance IDs, the script checks them against the IDs loaded from the Redis deletion keys.
+
+Matching IDs are removed from `instance_ids`. They are therefore treated as non-retained by the retention cleanup.
+
+The retention phase removes the flagged IDs' rows from:
+
+- `StrategyStatisticsLogs`
+- Dynamic rows in `DynamicIVObjects` according to the retention cleanup rules
+
+**Important:** The copy-trade flag handling does not directly delete the corresponding row from `StrategyInstances`. That table is handled separately by the stale-instance cleanup.
+
+### 8.4 `clear_copytrade_delete_keys()`
+
+```python
+clear_copytrade_delete_keys(redis_conn, delete_ids)
+```
+
+After the retention database operations have completed and been committed, this function deletes the Redis flag keys that were collected.
+
+If deletion of the Redis keys fails, the error is logged. A leftover key can cause the same instance to be excluded from retention again on a later run.
+
+---
+
+## 9. Behavior When No Instances Are Retained
+
+If the final `instance_ids` list is empty, the script deletes all rows from:
 
 ```text
 StrategyStatisticsLogs
 DynamicIVObjects
 ```
 
-Queries:
+The corresponding operations are:
 
 ```sql
-DELETE FROM StrategyStatisticsLogs
+DELETE FROM StrategyStatisticsLogs;
 ```
-
-and:
 
 ```sql
-DELETE FROM DynamicIVObjects
+DELETE FROM DynamicIVObjects;
 ```
 
-The changes are then committed.
+The changes are committed.
 
-> ⚠️ If the supplied strategy selection does not match any strategy instances, this branch removes all rows from both tables.
+> **Warning:** An empty retention list can result from an incorrect strategy selection, no matching instances, or all selected instances being excluded by copy-trade deletion flags. In this branch, the script deletes all rows from both retention tables. It does not directly delete rows from `StrategyInstances`.
 
 ---
 
-# 9. Cleanup for Retained Instances
+## 10. Cleanup for Retained Instances
 
-When retained `StrategyInstanceId` values exist, the script performs a more selective cleanup.
+When retained IDs exist, the script performs the following operations:
 
-The cleanup consists of:
-
-1. Capture zero-position statistics.
+1. Capture zero-position statistics for retained instances.
 2. Delete statistics for non-retained instances.
 3. Delete zero-position statistics from retained instances.
 4. Delete dynamic IV objects for non-retained instances.
-5. Delete dynamic IV objects associated with zero-position legs.
+5. Delete dynamic IV objects corresponding to captured zero-position legs.
+
+The cleanup uses the retained `StrategyInstanceId` list to determine which rows remain.
 
 ---
 
-# 10. Capture Zero-Position Legs
+## 11. Capturing Zero-Position Legs
 
 Before deleting zero-position statistics, the script captures:
 
@@ -434,157 +405,117 @@ for retained instances where:
 NetPosition = 0
 ```
 
-Query:
+The query is:
 
 ```sql
 SELECT StrategyInstanceId, IVName
 FROM StrategyStatisticsLogs
 WHERE StrategyInstanceId IN (...)
-AND NetPosition = 0
+  AND NetPosition = 0;
 ```
 
-The resulting pairs are stored in:
+The resulting pairs are stored in `zero_position_keys`.
 
-```text
-zero_position_keys
-```
-
-Format:
-
-```text
-(StrategyInstanceId, IVName)
-```
-
-These pairs are later used to identify corresponding `DynamicIVObjects`.
+The script uses `(StrategyInstanceId, IVName)` to match the corresponding `(StrategyInstanceId, Name)` values in `DynamicIVObjects`. The script comments state that `StrategyStatisticsLogs.IVName` and `DynamicIVObjects.Name` are expected to match.
 
 ---
 
-# 11. Delete Statistics for Non-Retained Instances
+## 12. Deleting Non-Retained Statistics
 
-All `StrategyStatisticsLogs` rows belonging to strategy instances that are not in the retained list are deleted.
-
-Query:
+All `StrategyStatisticsLogs` rows belonging to IDs outside the retained list are deleted:
 
 ```sql
 DELETE FROM StrategyStatisticsLogs
-WHERE StrategyInstanceId NOT IN (...)
+WHERE StrategyInstanceId NOT IN (...);
 ```
 
-This removes statistics associated with strategy instances that were not selected for retention.
+This removes statistics for strategy instances that were not selected for retention.
 
 ---
 
-# 12. Delete Zero-Position Statistics
+## 13. Deleting Zero-Position Statistics
 
-Even for retained strategy instances, statistics with:
+For retained instances, rows with:
 
 ```text
 NetPosition = 0
 ```
 
-are removed.
-
-Query:
+are deleted:
 
 ```sql
 DELETE FROM StrategyStatisticsLogs
 WHERE StrategyInstanceId IN (...)
-AND NetPosition = 0
+  AND NetPosition = 0;
 ```
 
-The number of deleted rows is added to the statistics deletion count.
+The affected row count is added to the statistics deletion count.
 
 ---
 
-# 13. Delete Dynamic IV Objects for Non-Retained Instances
+## 14. Deleting Dynamic IV Objects for Non-Retained Instances
 
-For `DynamicIVObjects`, the script removes rows where:
-
-```text
-IsDynamic = 1
-```
-
-and the `StrategyInstanceId` is not retained.
-
-Query:
+The script deletes dynamic IV objects belonging to non-retained strategy instances:
 
 ```sql
 DELETE FROM DynamicIVObjects
 WHERE IsDynamic = 1
-AND StrategyInstanceId NOT IN (...)
+  AND StrategyInstanceId NOT IN (...);
 ```
 
-Only dynamic IV objects are targeted by this cleanup step.
+Only rows where `IsDynamic = 1` are targeted by this retention cleanup step.
 
 ---
 
-# 14. Delete Dynamic IV Objects for Zero-Position Legs
+## 15. Deleting Dynamic IV Objects for Zero-Position Legs
 
-The previously captured:
+The previously captured `(StrategyInstanceId, IVName)` pairs are matched against `(StrategyInstanceId, Name)` in `DynamicIVObjects`.
 
-```text
-(StrategyInstanceId, IVName)
-```
-
-pairs are matched against:
-
-```text
-(StrategyInstanceId, Name)
-```
-
-in `DynamicIVObjects`.
-
-The cleanup targets:
-
-```text
-IsDynamic = 1
-```
-
-Query:
+The script deletes matching dynamic rows:
 
 ```sql
 DELETE FROM DynamicIVObjects
 WHERE IsDynamic = 1
-AND (StrategyInstanceId, Name) IN (...)
+  AND (StrategyInstanceId, Name) IN (...);
 ```
 
-This keeps the `DynamicIVObjects` cleanup aligned with the zero-position entries removed from `StrategyStatisticsLogs`.
+This aligns the dynamic IV cleanup with zero-position entries removed from `StrategyStatisticsLogs`.
 
 ---
 
-# 15. Transaction Handling
+## 16. Transaction Handling
 
-The retention cleanup is committed after successful database operations.
+The retention phase commits its database changes after the cleanup operations:
 
 ```python
 conn.commit()
 ```
 
-If a MySQL error occurs during the retention step:
+If a MySQL error occurs during the retention phase, the script rolls back:
 
 ```python
 conn.rollback()
 ```
 
-is executed and the error is logged.
+and logs the error.
 
-The script does not use one single transaction for the entire program. The retention phase and orphan cleanup operations perform commits as their respective operations complete.
+The script does not use one transaction for the entire program. Retention cleanup and orphan cleanup perform commits as their respective operations complete.
+
+Copy-trade Redis deletion keys are cleared after the retention cleanup has completed and committed. If the retention phase raises a MySQL error, the flag-clearing code is skipped so the keys remain for a later run.
 
 ---
 
-# 16. Redis Instrument Master
+## 17. Redis Instrument Master
 
-## 16.1 `INSTRUMENTS` Redis Key
+### 17.1 `INSTRUMENTS` Key
 
-The orphan cleanup reads instrument master data from Redis.
-
-The default Redis key is:
+The default Redis key containing the instrument master is:
 
 ```text
 INSTRUMENTS
 ```
 
-This key is expected to contain a Redis STRING containing newline-separated CSV records.
+The key is expected to be a Redis STRING containing newline-separated CSV records, one instrument per line.
 
 Example:
 
@@ -593,11 +524,9 @@ Example:
 110010002000017,NSE,BANKNIFTY,...
 ```
 
----
+### 17.2 Instrument ID Field
 
-## 16.2 Instrument ID Field
-
-The script extracts the InstrumentId from a configurable CSV field.
+The script extracts the instrument ID from a configurable CSV field.
 
 The default field index is:
 
@@ -605,71 +534,99 @@ The default field index is:
 0
 ```
 
-The index is zero-based.
+The index is zero-based. For example, field index `0` extracts the first value in a record.
 
-For example, with:
-
-```text
-110010002000016,NSE,NIFTY MIDCAP 100,...
-```
-
-field index `0` produces:
-
-```text
-110010002000016
-```
-
----
-
-## 16.3 Loading Instrument IDs
-
-### `load_instrument_ids_from_redis()`
+### 17.3 `load_instrument_ids_from_redis()`
 
 ```python
 load_instrument_ids_from_redis(
     redis_conn,
     instrument_key,
-    field_index
+    field_index,
+    expiry_index=None
 )
 ```
 
 The function:
 
-1. Reads the Redis `INSTRUMENTS` key.
-2. Splits the value into lines.
-3. Splits each line into CSV fields.
-4. Extracts the configured field.
-5. Adds valid InstrumentIds to a set.
+1. Reads the configured Redis key.
+2. Splits the string into lines.
+3. Splits each line into comma-separated fields.
+4. Extracts the configured instrument ID field.
+5. Optionally checks the expiry-date field.
+6. Adds valid instrument IDs to a set.
 
-The result is a set of instrument ID strings.
+The function returns a set of instrument ID strings.
 
-Example:
+If the Redis key is missing, empty, unreadable, or produces zero valid IDs, the function returns `None`. The caller aborts orphan cleanup rather than treating an unavailable instrument master as an empty set.
 
-```text
-{
-    "110010002000016",
-    "110010002000017"
-}
-```
-
-If the Redis key is missing, empty, unreadable, or produces zero IDs, the function returns `None`.
+**CSV parsing note:** The current script uses `line.split(',')`; it does not use a CSV parser that handles commas inside quoted fields.
 
 ---
 
-# 17. Redis Instrument Validation
+## 18. Instrument Expiry Filtering
 
-## 17.1 `is_instrument_present()`
+### 18.1 Expiry Column
 
-```python
-is_instrument_present(
-    instrument_ids,
-    instrument_id
-)
+The expiry-date field index is configurable through:
+
+```bash
+--redis-instrument-expiry-index
 ```
 
-This function checks whether an InstrumentId exists in the Redis-derived instrument set.
+The default index is:
 
-The logic is:
+```text
+21
+```
+
+The index is zero-based. Expiry values are expected in this format:
+
+```text
+YYYY-MM-DD
+```
+
+### 18.2 Expiry Rules
+
+When expiry filtering is enabled:
+
+- Instruments with expiry date today or earlier are excluded from the Redis instrument ID set.
+- Instruments with a blank expiry value are retained.
+- Instruments with an unparseable expiry value are retained.
+- If a row does not contain the configured expiry field, the script does not apply an expiry check to that row.
+
+The script logs the number of active IDs loaded and the number excluded as expired.
+
+### 18.3 16:00 Server-Local Cutoff
+
+The script defines:
+
+```python
+EXPIRY_CUTOFF_HOUR = 16
+```
+
+The expiry check uses the server's local time.
+
+| Script start time | Expiry filtering |
+|---|---|
+| Before 16:00 | Disabled |
+| At or after 16:00 | Enabled |
+
+Before 16:00, the script passes `expiry_index=None` to the instrument loader, preserving the previous behavior of loading instrument IDs without filtering expiry dates.
+
+At or after 16:00, the configured expiry field is used and instruments expiring today or earlier are excluded from the valid instrument set.
+
+---
+
+## 19. Redis Instrument Validation
+
+### 19.1 `is_instrument_present()`
+
+```python
+is_instrument_present(instrument_ids, instrument_id)
+```
+
+This function checks whether an instrument ID exists in the set loaded from Redis.
 
 ```text
 InstrumentId exists in Redis
@@ -681,162 +638,93 @@ InstrumentId does not exist
 Missing
 ```
 
-If the instrument master could not be loaded, the orphan cleanup is aborted before processing `StrategyInstances`.
+If the instrument set is `None`, the function returns `True` as a defensive fallback. In normal cleanup flow, the instrument loader is checked first and orphan cleanup is aborted when the set is unavailable.
 
 ---
 
-# 18. Orphaned Strategy Instance Cleanup
+## 20. Orphaned Strategy Instance Cleanup
 
-## 18.1 `cleanup_stale_strategy_instances()`
+### 20.1 `cleanup_stale_strategy_instances()`
 
 ```python
 cleanup_stale_strategy_instances(
     conn,
     redis_conn,
     redis_instrument_key,
-    redis_instrument_field_index
+    redis_instrument_field_index,
+    redis_expiry_index=None
 )
 ```
 
-This function compares database strategy-instance information against the Redis instrument master.
+This function compares the instrument references stored in MySQL against the Redis instrument master.
 
 It reads:
 
 ```sql
 SELECT StrategyInstanceId, IVObjects
-FROM StrategyInstances
+FROM StrategyInstances;
 ```
 
-Each strategy instance is evaluated according to its `IVObjects` content.
+Each row is processed according to its `IVObjects` value.
+
+Before processing strategy instances, the function loads the Redis instrument IDs. If the instrument master cannot be loaded, it logs an error and aborts orphan cleanup.
 
 ---
 
-# 19. `IVObjects` JSON Structure
+## 21. `IVObjects` JSON Structure
 
-The `IVObjects` field is expected to contain a JSON array.
-
-Each object can contain:
-
-```text
-InstrumentId
-```
+The `IVObjects` column is expected to contain a JSON array. Each item can contain an `InstrumentId` field.
 
 Example:
 
 ```json
 [
-    {
-        "InstrumentId": "110010002000016"
-    },
-    {
-        "InstrumentId": "110010002000017"
-    }
+  {
+    "InstrumentId": "110010002000016"
+  },
+  {
+    "InstrumentId": "110010002000017"
+  }
 ]
 ```
 
-The script parses the value using JSON decoding.
+The script parses this field using `json.loads()`.
 
 ---
 
-# 20. Invalid `IVObjects` Data
+## 22. Invalid `IVObjects` Data
 
-If the `IVObjects` value contains invalid JSON:
+If `IVObjects` contains invalid JSON, the script logs an error and skips that `StrategyInstanceId`.
 
-```text
-StrategyInstanceId
-        ↓
-JSON parsing fails
-        ↓
-Log error
-        ↓
-Skip StrategyInstance
-```
+If the JSON parses successfully but the value is not a list, the script also logs an error and skips the strategy instance.
 
-If the parsed JSON value is not a list, the strategy instance is also skipped.
-
-Examples of invalid data:
-
-```text
-Malformed JSON
-```
-
-or:
-
-```json
-{
-    "InstrumentId": "123"
-}
-```
-
-when an array is expected.
+Examples of unsupported data include malformed JSON or a JSON object where an array is expected.
 
 ---
 
-# 21. Strategy Instance with `IVObjects`
+## 23. Strategy Instance with Non-Empty `IVObjects`
 
-When:
+When `IVObjects` contains one or more objects, the script checks each available `InstrumentId` against the Redis instrument set.
 
-```text
-IVObjects
-```
+The script stops checking when it finds the first missing instrument ID.
 
-contains one or more objects, the script checks the InstrumentId values against Redis.
+If any referenced instrument is missing, the script deletes **all rows for that `StrategyInstanceId`** from:
 
-The script stops checking as soon as it finds the first missing InstrumentId.
+- `StrategyStatisticsLogs`
+- `DynamicIVObjects`
+- `StrategyInstances`
 
-Flow:
+The deletes are performed using the `StrategyInstanceId`, without filtering the dependent-table deletes by instrument ID.
 
-```text
-StrategyInstance
-       ↓
-Read IVObjects
-       ↓
-Check InstrumentId
-       ↓
-Present?
-   ┌───────┴───────┐
-  Yes              No
-   ↓                ↓
-Check next       Delete complete
-instrument       StrategyInstance
-```
+The transaction is committed after the deletes succeed.
+
+> **Important:** The script does not delete only the missing instrument from a non-empty `IVObjects` array. It deletes the complete strategy instance and its associated rows from the three tables.
+
+If all referenced instrument IDs are present, the strategy instance is left unchanged.
 
 ---
 
-# 22. Missing Instrument in `IVObjects`
-
-When a missing InstrumentId is found, the script deletes **all rows belonging to that `StrategyInstanceId`** from:
-
-```text
-StrategyStatisticsLogs
-DynamicIVObjects
-StrategyInstances
-```
-
-The deletes are:
-
-```sql
-DELETE FROM StrategyStatisticsLogs
-WHERE StrategyInstanceId = %s
-```
-
-```sql
-DELETE FROM DynamicIVObjects
-WHERE StrategyInstanceId = %s
-```
-
-```sql
-DELETE FROM StrategyInstances
-WHERE StrategyInstanceId = %s
-```
-
-The transaction is then committed.
-
-> ⚠️ The script does not delete only the missing instrument. It removes the complete strategy instance and all related rows identified by that `StrategyInstanceId`.
-
----
-
-# 23. Strategy Instance with Empty `IVObjects`
+## 24. Strategy Instance with Empty `IVObjects`
 
 When:
 
@@ -844,99 +732,80 @@ When:
 IVObjects = []
 ```
 
-the script does **not** delete the `StrategyInstances` row.
+the script does not delete the `StrategyInstances` row.
 
-Instead, it queries:
+Instead, it queries the dynamic IV objects for that instance:
 
 ```sql
 SELECT InstrumentId
 FROM DynamicIVObjects
-WHERE StrategyInstanceId = %s
+WHERE StrategyInstanceId = %s;
 ```
 
-Each returned InstrumentId is compared against the Redis instrument set.
+Each returned instrument ID is checked against the Redis instrument set.
 
 ---
 
-# 24. Missing Instruments for Empty `IVObjects`
+## 25. Missing Instruments for Empty `IVObjects`
 
-When a `DynamicIVObjects` InstrumentId is not found in Redis, the script deletes the matching pair from both:
+When a `DynamicIVObjects` instrument ID is missing from Redis, the script deletes the matching instrument pair from both:
 
-```text
-DynamicIVObjects
-StrategyStatisticsLogs
-```
+- `DynamicIVObjects`
+- `StrategyStatisticsLogs`
 
-Queries:
+The deletes are filtered by `StrategyInstanceId` and `InstrumentId`.
 
 ```sql
 DELETE FROM DynamicIVObjects
 WHERE StrategyInstanceId = %s
-AND InstrumentId = %s
+  AND InstrumentId = %s;
 ```
-
-and:
 
 ```sql
 DELETE FROM StrategyStatisticsLogs
 WHERE StrategyInstanceId = %s
-AND InstrumentId = %s
+  AND InstrumentId = %s;
 ```
 
 The changes are committed.
 
-The corresponding `StrategyInstances` row remains unchanged.
+The corresponding `StrategyInstances` row remains unchanged in this branch.
 
 ---
 
-# 25. Orphan Cleanup Statistics
+## 26. Orphan Cleanup Statistics
 
-The orphan cleanup tracks two counters:
+The orphan cleanup tracks two counters.
 
-```text
-total_deleted_instances
-total_deleted_pairs
-```
+### 26.1 `total_deleted_instances`
 
-### `total_deleted_instances`
+Counts `StrategyInstances` rows deleted because an instrument referenced by a non-empty `IVObjects` array was missing from Redis.
 
-Counts `StrategyInstances` rows deleted because an InstrumentId referenced by a non-empty `IVObjects` array was missing from Redis.
+### 26.2 `total_deleted_pairs`
 
-### `total_deleted_pairs`
+Counts instrument pairs cleaned up when `IVObjects` is empty and a missing instrument ID is found in `DynamicIVObjects`.
 
-Counts instrument pairs cleaned up when `IVObjects` is empty and a missing InstrumentId is found in `DynamicIVObjects`.
-
-At completion, the script logs both values.
-
-Example:
-
-```text
-Orphaned-instance cleanup done:
-5 StrategyInstances deleted,
-12 instrument pairs cleaned up
-```
+At completion, the script logs the number of deleted strategy instances and cleaned instrument pairs.
 
 ---
 
-# 26. Command-Line Arguments
+## 27. Command-Line Arguments
 
-## 26.1 Database Arguments
+### 27.1 Database Arguments
 
-| Argument     | Default                     | Description    |
-| ------------ | --------------------------- | -------------- |
-| `--user`     | Global config / `root`      | MySQL username |
-| `--password` | Global config / `root`      | MySQL password |
-| `--host`     | Global config / `127.0.0.1` | MySQL host     |
-| `--database` | Global config / `Blitz`     | Database name  |
-| `--port`     | Global config / `3306`      | MySQL port     |
+| Argument | Default | Description |
+|---|---|---|
+| `--user` | Global config / `root` | MySQL username |
+| `--password` | Global config / `root` | MySQL password |
+| `--host` | Global config / `127.0.0.1` | MySQL host |
+| `--database` | Global config / `Blitz` | Database name |
+| `--port` | Global config / `3306` | MySQL port |
 
----
+### 27.2 Strategy Argument
 
-## 26.2 Strategy Argument
-
-| Argument       | Default             | Description                                      |
-| -------------- | ------------------- | ------------------------------------------------ |
-| `--strategies` | `Copy Trade:Matrix` | Strategies and optional instance names to retain |
+| Argument | Default | Description |
+|---|---|---|
+| `--strategies` | `Copy Trade:Matrix` | Strategy names and optional instance names to retain |
 
 Example:
 
@@ -944,52 +813,46 @@ Example:
 --strategies "ABX1:Instance1|Instance2,XYZ"
 ```
 
+### 27.3 Redis Arguments
+
+| Argument | Default | Description |
+|---|---|---|
+| `--redis-host` | Global config / `127.0.0.1` | Redis host |
+| `--redis-port` | Global config / `6379` | Redis port |
+| `--redis-db` | Global config / `0` | Redis database index |
+| `--redis-instrument-key` | `INSTRUMENTS` | Redis key containing instrument master data |
+| `--redis-instrument-field-index` | `0` | Zero-based CSV field containing `InstrumentId` |
+| `--redis-instrument-expiry-index` | `21` | Zero-based CSV field containing expiry date |
+| `--redis-copytrade-delete-key` | `COPYTRADEINSTANCEDELETE` | Redis prefix for copy-trade deletion flags |
+
+Copy-trade deletion keys are expected to follow:
+
+```text
+<prefix>:<EntityId>:<StrategyInstanceId>
+```
+
+### 27.4 Logging Argument
+
+| Argument | Default | Description |
+|---|---|---|
+| `--log-file` | `rt_ivobj_and_sstat.log` beside the script | Log file path |
+
+The log file is appended to on each run.
+
 ---
 
-## 26.3 Redis Arguments
+## 28. Command-Line Examples
 
-| Argument                         | Default                     | Description                                  |
-| -------------------------------- | --------------------------- | -------------------------------------------- |
-| `--redis-host`                   | Global config / `127.0.0.1` | Redis host                                   |
-| `--redis-port`                   | Global config / `6379`      | Redis port                                   |
-| `--redis-db`                     | Global config / `0`         | Redis database index                         |
-| `--redis-instrument-key`         | `INSTRUMENTS`               | Redis key containing instrument master       |
-| `--redis-instrument-field-index` | `0`                         | Zero-based CSV field containing InstrumentId |
-
----
-
-## 26.4 Logging Argument
-
-| Argument     | Default                                | Description   |
-| ------------ | -------------------------------------- | ------------- |
-| `--log-file` | `rt_ivobj_and_sstat.log` beside script | Log file path |
-
-The log file is appended to on every run.
-
----
-
-# 27. Command-Line Examples
-
-## 27.1 Retain Specific Strategy Instances
+### 28.1 Retain Specific Strategy Instances
 
 ```bash
 python rt_ivobj_and_sstat.py \
   --strategies "ABX1:Instance1|Instance2"
 ```
 
-This searches for:
+This retains matching IDs for strategy `ABX1` and the specified instance names.
 
-```text
-StrategyName = ABX1
-InstanceName = Instance1
-InstanceName = Instance2
-```
-
-The matching `StrategyInstanceId` values are retained during the retention phase.
-
----
-
-## 27.2 Retain All Instances of a Strategy
+### 28.2 Retain All Instances of a Strategy
 
 ```bash
 python rt_ivobj_and_sstat.py \
@@ -1004,29 +867,16 @@ ABX1:*
 
 All matching instances for `ABX1` are selected.
 
----
-
-## 27.3 Multiple Strategies
+### 28.3 Multiple Strategies
 
 ```bash
 python rt_ivobj_and_sstat.py \
   --strategies "ABX1:Instance1|Instance2,XYZ"
 ```
 
-This means:
+This selects the two named `ABX1` instances and all instances of `XYZ`.
 
-```text
-ABX1
- ├── Instance1
- └── Instance2
-
-XYZ
- └── All instances
-```
-
----
-
-## 27.4 Custom Redis Instrument Key
+### 28.4 Custom Redis Instrument Key
 
 ```bash
 python rt_ivobj_and_sstat.py \
@@ -1034,9 +884,7 @@ python rt_ivobj_and_sstat.py \
   --redis-instrument-key INSTRUMENTS
 ```
 
----
-
-## 27.5 Custom Redis Database
+### 28.5 Custom Redis Database
 
 ```bash
 python rt_ivobj_and_sstat.py \
@@ -1044,9 +892,23 @@ python rt_ivobj_and_sstat.py \
   --redis-db 1
 ```
 
----
+### 28.6 Custom Expiry Field
 
-## 27.6 Custom Log File
+```bash
+python rt_ivobj_and_sstat.py \
+  --strategies "ABX1" \
+  --redis-instrument-expiry-index 21
+```
+
+### 28.7 Custom Copy-Trade Delete Prefix
+
+```bash
+python rt_ivobj_and_sstat.py \
+  --strategies "ABX1" \
+  --redis-copytrade-delete-key COPYTRADEINSTANCEDELETE
+```
+
+### 28.8 Custom Log File
 
 ```bash
 python rt_ivobj_and_sstat.py \
@@ -1056,7 +918,7 @@ python rt_ivobj_and_sstat.py \
 
 ---
 
-# 28. Complete Execution Sequence
+## 29. Complete Execution Sequence
 
 ```text
 Start
@@ -1073,67 +935,64 @@ Connect to MySQL
   ↓
 Find retained StrategyInstanceId values
   ↓
-┌─────────────────────────────┐
-│ Retained IDs found?         │
-└──────────────┬──────────────┘
-               │
-       ┌───────┴───────┐
-       │               │
-      No              Yes
-       │               │
-       ↓               ↓
-Delete all        Capture zero-position
-StrategyStats     statistics
-and DynamicIV          ↓
-Objects            Delete non-retained
-       │            statistics
-       │                ↓
-       │            Delete zero-position
-       │            statistics
-       │                ↓
-       │            Delete non-retained
-       │            dynamic objects
-       │                ↓
-       │            Delete matching
-       │            zero-position
-       │            dynamic objects
-       │
-       └──────────┬──────────┘
-                  ↓
-             Commit DB work
-                  ↓
-             Connect to Redis
-                  ↓
-             Load INSTRUMENTS
-                  ↓
-          Instrument master available?
-             ┌────┴────┐
-            No         Yes
-             │          │
-             ↓          ↓
-          Abort      Read StrategyInstances
-          orphan          ↓
-          cleanup      Parse IVObjects
-                         ↓
-                   Check InstrumentIds
-                         ↓
-                  Remove stale records
-                         ↓
-                 Close MySQL connection
-                         ↓
-                        End
+Read copy-trade deletion flags from Redis
+  ↓
+Exclude flagged IDs from retention list
+  ↓
+Is the retention list empty?
+  ├── Yes → Delete all StrategyStatisticsLogs
+  │         and DynamicIVObjects rows
+  └── No  → Capture zero-position legs
+            ↓
+            Delete non-retained statistics
+            ↓
+            Delete zero-position statistics
+            ↓
+            Delete non-retained dynamic IV objects
+            ↓
+            Delete dynamic IV objects for zero-position legs
+  ↓
+Commit retention cleanup
+  ↓
+Clear processed copy-trade flag keys
+  ↓
+Check server-local time
+  ├── Before 16:00 → Disable expiry filtering
+  └── At/after 16:00 → Enable expiry filtering
+  ↓
+Load Redis INSTRUMENTS
+  ↓
+Instrument master available?
+  ├── No → Abort orphan cleanup
+  └── Yes
+       ↓
+       Read StrategyInstances
+       ↓
+       Parse IVObjects
+       ↓
+       Check InstrumentIds
+       ↓
+       Delete stale instances or missing instrument pairs
+       ↓
+Close MySQL connection
+  ↓
+End
 ```
 
 ---
 
-# 29. Retention Phase Summary
+## 30. Retention Phase Summary
 
-The first phase is focused on retaining selected strategy instances.
+The retention phase selects strategy instances using `--strategies`, then removes data that should not be retained.
 
 ```text
 --strategies
       ↓
-Find StrategyInstanceId
+Find StrategyInstanceId values
+      ↓
+Load copy-trade deletion flags
+      ↓
+Exclude flagged IDs from retention
       ↓
 Keep selected instances
       ↓
@@ -1143,157 +1002,137 @@ Remove zero-position statistics
       ↓
 Remove non-retained dynamic IV objects
       ↓
-Remove dynamic IV objects for
-zero-position legs
+Remove dynamic IV objects for zero-position legs
+      ↓
+Commit retention changes
+      ↓
+Clear processed Redis deletion flags
 ```
 
 ---
 
-# 30. Orphan Cleanup Phase Summary
+## 31. Orphan Cleanup Phase Summary
 
-The second phase compares database instrument references against Redis.
+The orphan cleanup compares database instrument references against the Redis instrument master.
 
 ```text
 Redis INSTRUMENTS
        ↓
 Load InstrumentIds
        ↓
+Apply expiry filtering when enabled
+       ↓
 Read StrategyInstances
        ↓
-Check IVObjects
+Parse IVObjects
        ↓
-Instrument exists?
+Check InstrumentIds
+       ↓
+Instrument present?
    ┌───────┴───────┐
-  Yes              No
-   ↓                ↓
-Keep             Remove stale
-instance         records
+  Yes             No
+   ↓               ↓
+Keep instance    Remove stale records
 ```
 
 For empty `IVObjects`, the script checks `DynamicIVObjects` directly and removes only missing instrument pairs.
 
 ---
 
-# 31. Important Operational Behavior
+## 32. Important Operational Behavior
 
 ### Missing Redis Instrument Master
 
-If the Redis `INSTRUMENTS` key cannot be loaded or parsed into InstrumentIds, orphan cleanup is aborted.
+If the Redis `INSTRUMENTS` key cannot be loaded or parsed into instrument IDs, orphan cleanup is aborted.
 
-The script does not treat unavailable instrument-master data as an empty instrument set.
-
-This prevents the cleanup from incorrectly treating every database instrument as missing.
-
----
+The script does not treat unavailable instrument-master data as an empty set. This prevents the cleanup from incorrectly treating every database instrument as missing.
 
 ### Missing Instrument in Non-Empty `IVObjects`
 
-If one InstrumentId referenced by `IVObjects` is missing from Redis:
-
-```text
-Entire StrategyInstance
-       ↓
-Deleted
-```
-
-The associated:
-
-```text
-StrategyStatisticsLogs
-DynamicIVObjects
-```
-
-rows for that StrategyInstanceId are also deleted.
-
----
+If one instrument ID referenced by a non-empty `IVObjects` array is missing from Redis, the entire `StrategyInstance` and its associated rows are deleted.
 
 ### Empty `IVObjects`
 
-If `IVObjects` is empty:
+If `IVObjects` is empty, the `StrategyInstances` row is retained. Only missing instrument pairs in `DynamicIVObjects` and `StrategyStatisticsLogs` are removed.
 
-```text
-StrategyInstances row
-       ↓
-Retained
-```
+### Expiry Filtering
 
-Only missing instrument pairs in:
-
-```text
-DynamicIVObjects
-StrategyStatisticsLogs
-```
-
-are removed.
-
----
+Expiry filtering is disabled before 16:00 server-local time. At or after 16:00, instruments whose expiry date is today or earlier are excluded from the valid Redis instrument set.
 
 ### Invalid JSON
 
 If `IVObjects` contains invalid JSON, the strategy instance is skipped and an error is logged.
 
----
-
 ### Unsupported JSON Structure
 
 If `IVObjects` parses successfully but is not a list, the strategy instance is skipped.
 
+### Copy-Trade Flag Clearing
+
+The Redis copy-trade deletion flags are cleared after retention database changes are committed. If Redis key deletion fails, the leftover keys can be processed again on a later run.
+
 ---
 
-# 32. Error Handling
+## 33. Error Handling
 
 The script handles MySQL errors during:
 
-* Database connection
-* Strategy retention queries
-* Statistics deletion
-* Dynamic IV cleanup
-* Strategy instance cleanup
+- Database connection
+- Strategy retention queries
+- Statistics deletion
+- Dynamic IV cleanup
+- Strategy instance cleanup
 
 Redis errors are handled during:
 
-* Redis connection
-* Instrument master retrieval
-* Redis instrument validation
+- Redis connection
+- Copy-trade deletion-key scan
+- Instrument-master retrieval
+- Redis instrument validation
 
 Errors are written to the configured log file.
 
-Database errors during cleanup trigger:
+Database errors during a cleanup operation trigger:
 
 ```python
 conn.rollback()
 ```
 
----
-
-# 33. Database Connection Closing
-
-The MySQL connection is closed after:
-
-1. Strategy retention cleanup
-2. Redis orphan cleanup
-
-The script closes the connection at the end of the main execution flow.
+The retention phase and orphan cleanup handle their database operations separately.
 
 ---
 
-# 34. Function Reference
+## 34. Database Connection Closing
 
-| Function                             | Responsibility                                                    |
-| ------------------------------------ | ----------------------------------------------------------------- |
-| `init_logger()`                      | Initializes the application logger                                |
-| `get_db_connection()`                | Connects to MySQL                                                 |
-| `get_redis_connection()`             | Connects to Redis and validates the connection                    |
-| `load_instrument_ids_from_redis()`   | Loads InstrumentIds from the Redis `INSTRUMENTS` key              |
-| `is_instrument_present()`            | Checks whether an InstrumentId exists in the Redis instrument set |
-| `cleanup_stale_strategy_instances()` | Removes stale strategy instances and missing instrument pairs     |
-| `main()`                             | Controls strategy retention and orphan cleanup                    |
+The MySQL connection is closed after the retention and Redis orphan-cleanup phases complete.
+
+The main function closes the connection using:
+
+```python
+conn.close()
+```
 
 ---
 
-# 35. Data Sources and Tables
+## 35. Function Reference
 
-## MySQL Tables
+| Function | Responsibility |
+|---|---|
+| `init_logger()` | Initializes the application logger with the selected log file |
+| `get_db_connection()` | Connects to MySQL using the supplied configuration |
+| `get_redis_connection()` | Connects to Redis and validates the connection |
+| `load_instrument_ids_from_redis()` | Loads instrument IDs from the Redis instrument master and optionally filters expired instruments |
+| `load_copytrade_delete_ids()` | Scans Redis for copy-trade deletion flags and groups them by strategy instance ID |
+| `clear_copytrade_delete_keys()` | Removes processed copy-trade deletion flag keys from Redis |
+| `is_instrument_present()` | Checks whether an instrument ID exists in the Redis-derived set |
+| `cleanup_stale_strategy_instances()` | Removes stale strategy instances or missing instrument pairs |
+| `main()` | Controls argument parsing, retention cleanup, Redis flag handling, expiry cutoff, and orphan cleanup |
+
+---
+
+## 36. Data Sources and Tables
+
+### 36.1 MySQL Tables
 
 The script operates on:
 
@@ -1303,158 +1142,67 @@ DynamicIVObjects
 StrategyInstances
 ```
 
-### `StrategyStatisticsLogs`
+#### `StrategyStatisticsLogs`
 
 Used to:
 
-* Find retained `StrategyInstanceId` values.
-* Remove non-retained strategy statistics.
-* Remove zero-position statistics.
-* Remove statistics associated with missing instruments.
+- Find retained `StrategyInstanceId` values.
+- Remove non-retained strategy statistics.
+- Remove zero-position statistics.
+- Remove statistics associated with missing instruments.
 
-### `DynamicIVObjects`
+#### `DynamicIVObjects`
 
 Used to:
 
-* Remove dynamic objects for non-retained instances.
-* Remove objects associated with zero-position legs.
-* Remove missing instrument pairs during orphan cleanup.
+- Remove dynamic objects for non-retained instances.
+- Remove objects associated with zero-position legs.
+- Remove missing instrument pairs during orphan cleanup.
 
-### `StrategyInstances`
+#### `StrategyInstances`
 
 Used during orphan cleanup to:
 
-* Read `StrategyInstanceId`
-* Read `IVObjects`
-* Validate referenced InstrumentIds
-* Remove stale strategy instances
+- Read `StrategyInstanceId`.
+- Read `IVObjects`.
+- Validate referenced instrument IDs.
+- Remove stale strategy instances when a non-empty `IVObjects` array references a missing instrument.
+
+### 36.2 Redis Keys
+
+| Redis key | Purpose |
+|---|---|
+| `INSTRUMENTS` | Contains the instrument master as newline-separated CSV records |
+| `COPYTRADEINSTANCEDELETE:<EntityId>:<StrategyInstanceId>` | Marks a copy-trade strategy instance for exclusion from retention |
+
+The copy-trade deletion prefix can be changed using `--redis-copytrade-delete-key`.
 
 ---
 
-# 36. Redis Data
-
-The script expects the Redis key:
-
-```text
-INSTRUMENTS
-```
-
-to contain newline-separated CSV records.
-
-The configured field index determines which CSV field is interpreted as the InstrumentId.
-
-Default:
-
-```text
-Field Index: 0
-```
-
----
-
-# 37. Operational Safety Checklist
+## 37. Pre-Execution Safety Checklist
 
 Before running the script:
 
-* [ ] Verify the MySQL host.
-* [ ] Verify the MySQL database.
-* [ ] Verify database credentials.
-* [ ] Review the `--strategies` value.
-* [ ] Confirm the strategy and instance names are correct.
-* [ ] Verify Redis host and port.
-* [ ] Verify the Redis database index.
-* [ ] Confirm the `INSTRUMENTS` key contains valid instrument master data.
-* [ ] Verify the InstrumentId field index.
-* [ ] Confirm the log file location.
-* [ ] Review the expected cleanup impact before production execution.
-
-> ⚠️ **Important:** An incorrect `--strategies` value can cause the retention phase to delete more data than intended. In particular, if no matching `StrategyInstanceId` values are found, the script deletes all rows from `StrategyStatisticsLogs` and `DynamicIVObjects`.
+- [ ] Confirm the MySQL host, port, and database.
+- [ ] Confirm the selected strategy and instance names.
+- [ ] Check whether the retention list could become empty.
+- [ ] Confirm the Redis database and key names.
+- [ ] Verify the `INSTRUMENTS` record format.
+- [ ] Verify the instrument ID field index.
+- [ ] Verify the expiry field index and date format.
+- [ ] Confirm the server-local time relative to the 16:00 expiry cutoff.
+- [ ] Review copy-trade deletion flag keys.
+- [ ] Take a database backup or ensure a tested recovery procedure is available.
+- [ ] Ensure database credentials are not printed or exposed in logs.
 
 ---
 
-# 38. Functional Summary
+## 38. Final Summary
 
-The script performs the following complete workflow:
+`rt_ivobj_and_sstat.py` performs two cleanup phases in one run.
 
-```text
-                    START
-                      ↓
-              Parse Arguments
-                      ↓
-              Initialize Logger
-                      ↓
-              Connect to MySQL
-                      ↓
-              Parse Strategies
-                      ↓
-        Find Retained StrategyInstanceIds
-                      ↓
-             ┌────────┴────────┐
-             │                 │
-       No retained IDs     IDs found
-             │                 │
-             ↓                 ↓
-      Delete all Stats    Keep selected IDs
-      Delete all IVObjs         ↓
-                            Delete non-retained
-                            statistics
-                                 ↓
-                            Delete zero-position
-                            statistics
-                                 ↓
-                            Delete non-retained
-                            DynamicIVObjects
-                                 ↓
-                            Delete zero-position
-                            dynamic objects
-             │                 │
-             └────────┬────────┘
-                      ↓
-                 Connect Redis
-                      ↓
-              Load INSTRUMENTS
-                      ↓
-             Read StrategyInstances
-                      ↓
-                Parse IVObjects
-                      ↓
-              Validate InstrumentIds
-                      ↓
-          ┌───────────┴───────────┐
-          │                       │
-   Missing in IVObjects      IVObjects empty
-          │                       │
-          ↓                       ↓
- Delete complete instance    Check DynamicIVObjects
-          │                       │
-          ↓                       ↓
- Delete related Stats       Delete missing pairs
- and DynamicIVObjects             │
-          │                       │
-          └───────────┬───────────┘
-                      ↓
-             Close MySQL Connection
-                      ↓
-                     END
-```
+The retention phase keeps selected strategy instances, excludes instances flagged for copy-trade deletion, and removes non-retained or zero-position statistics and dynamic IV objects.
 
----
+The orphan cleanup phase validates instrument references against Redis. It applies expiry filtering at or after 16:00 server-local time, removes complete strategy instances when a missing instrument is found in a non-empty `IVObjects` array, and removes only missing instrument pairs when `IVObjects` is empty.
 
-# 39. Final Summary
-
-`rt_ivobj_and_sstat.py` is a combined MySQL and Redis cleanup utility.
-
-Its primary responsibilities are:
-
-* Retain selected strategy instances.
-* Remove statistics for non-retained strategy instances.
-* Remove zero-position statistics.
-* Remove dynamic IV objects associated with removed data.
-* Read the Redis `INSTRUMENTS` master.
-* Detect strategy instances referencing instruments no longer present in Redis.
-* Remove complete stale strategy instances when their non-empty `IVObjects` reference a missing instrument.
-* Remove individual missing instrument pairs when `IVObjects` is empty.
-* Maintain logs of cleanup activity and errors.
-
-The script performs the strategy-retention phase first and the Redis-based orphan cleanup phase afterward.
-
-Because both phases can permanently delete database records, the database environment, strategy selection, Redis instrument master, and command-line parameters should be verified before execution.
+The script relies on accurate MySQL configuration, strategy selection, Redis data, and instrument-master field indexes. Because it deletes database records, these inputs should be verified before every execution.
