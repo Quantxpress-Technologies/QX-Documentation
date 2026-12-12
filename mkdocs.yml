@@ -99,7 +99,8 @@ nav:
               - Upload F&O Positions: bod-eod/bod-eod/bod/position-holding-upload.md
               - Checksum Tracker: bod-eod/bod-eod/bod/checksum-tracker.md
               - Copy Files Source to Destination: bod-eod/bod-eod/bod/file-directory-copy.md
-              - Instrument Master: bod-eod/bod-eod/bod/nse-instrument-parser.md
+              - Download 52-week high/low file from NSE: bod-eod/bod-eod/bod/nse_52_week_high_low_download.md
+              - Upload Instrument Master: bod-eod/bod-eod/bod/nse-instrument-parser.md
               - Upload Daily Signal Strategies: bod-eod/bod-eod/bod/signal-strategy-dailies-upload.md
               - Import Users: bod-eod/bod-eod/bod/import-users.md
           - EOD:
