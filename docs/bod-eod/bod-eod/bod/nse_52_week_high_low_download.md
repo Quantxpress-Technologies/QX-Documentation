@@ -20,7 +20,7 @@ The Instrument Master application reads this file through `application.py`. The 
 The date in the URL uses the `DDMMYYYY` format.
 
 ## 2. Execution Workflow
-
+ 
 1. Determines the run date. If `--date` is not provided, the current system date is used.
 2. Starts checking from the day before the run date.
 3. Skips Saturdays and Sundays.
